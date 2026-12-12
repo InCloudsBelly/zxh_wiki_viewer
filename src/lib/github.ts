@@ -1442,7 +1442,8 @@ export function buildWikiData(
   )) {
     const normalizedPath = normalizeWikiPath(file.path);
     const { frontmatter, body } = parseFrontmatter(file.content);
-    const links = extractWikiLinks(file.content, normalizedPath);
+    const links = extractWikiLinks(file.content, normalizedPath)
+      .filter((target) => !target.startsWith("agent/"));
     const slug = slugFromPath(normalizedPath);
     const category = inferCategory(normalizedPath, frontmatter);
 
@@ -1472,9 +1473,13 @@ export function buildWikiData(
     });
   }
 
-  // Build categories
+  const isAgentCompanionPath = (pagePath: string) =>
+    pagePath.toLowerCase().startsWith("agent/");
+  const visiblePages = pages.filter((p) => !isAgentCompanionPath(p.path));
+
+  // Build categories (human-readable pages only)
   const categories: Record<string, WikiPage[]> = {};
-  for (const page of pages) {
+  for (const page of visiblePages) {
     if (!categories[page.category]) {
       categories[page.category] = [];
     }
@@ -1487,8 +1492,8 @@ export function buildWikiData(
 
   const hierarchy =
     options.hierarchyMode === "selfwiki"
-      ? buildSelfWikiHierarchy(pages)
-      : buildHierarchy(repo, pages);
+      ? buildSelfWikiHierarchy(visiblePages)
+      : buildHierarchy(repo, visiblePages);
   const pageLevels = new Map<string, number>();
   const entryTitles = new Map<string, string>();
 
@@ -1507,17 +1512,17 @@ export function buildWikiData(
   }
   collectPageLevels(hierarchy);
 
-  // Build knowledge graph
-  const slugSet = new Set(pages.map((p) => p.slug));
+  // Build knowledge graph (human pages in graph; agent companions addressed by full path only)
   const slugByName = new Map<string, string>();
   const directorySlug = new Map<string, string>();
-  for (const p of pages) {
+  for (const p of visiblePages) {
     const name = withoutExtension(basename(p.path)).toLowerCase();
     const path = p.path.toLowerCase();
     const pathWithoutExtension = withoutExtension(path);
     if (!slugByName.has(name)) slugByName.set(name, p.slug);
     slugByName.set(path, p.slug);
     slugByName.set(pathWithoutExtension, p.slug);
+
 
     const directory = dirname(p.path).toLowerCase();
     if (
@@ -1534,7 +1539,7 @@ export function buildWikiData(
     directorySlug.set(siblingDirectory, p.slug);
   }
 
-  const nodes: GraphNode[] = pages.map((p) => ({
+  const nodes: GraphNode[] = visiblePages.map((p) => ({
     id: p.slug,
     title: p.title,
     displayTitle: entryTitles.get(p.slug) ?? getDisplayTitle(p.title, p.path),
@@ -1544,11 +1549,11 @@ export function buildWikiData(
   }));
 
   const links: GraphLink[] = [];
-  for (const page of pages) {
+  for (const page of visiblePages) {
     for (const link of page.links) {
       const targetSlug =
         slugByName.get(link) ?? directorySlug.get(link.replace(/\/$/, ""));
-      if (targetSlug && slugSet.has(targetSlug)) {
+      if (targetSlug) {
         links.push({ source: page.slug, target: targetSlug });
       }
     }

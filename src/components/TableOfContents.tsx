@@ -2,14 +2,17 @@
 
 import { useEffect, useState, useMemo, type MouseEvent } from "react";
 import { List } from "lucide-react";
+import { formatRouteHash, plainClick } from "../lib/wiki-route.mjs";
 import { extractHeadings } from "../lib/markdown.mjs";
 
 interface TableOfContentsProps {
+  slug?: string;
   content: string;
   slugByName?: Map<string, string>;
+  onSelectHeading?: (id: string) => void;
 }
 
-export default function TableOfContents({ content, slugByName }: TableOfContentsProps) {
+export default function TableOfContents({ slug, content, slugByName, onSelectHeading }: TableOfContentsProps) {
   const [activeId, setActiveId] = useState<string>("");
   const headings = useMemo(() => extractHeadings(content, slugByName), [content, slugByName]);
 
@@ -35,6 +38,7 @@ export default function TableOfContents({ content, slugByName }: TableOfContents
   }, [headings]);
 
   function handleHeadingClick(event: MouseEvent<HTMLAnchorElement>, id: string) {
+    if (!plainClick(event)) return;
     const target = document.getElementById(id);
     const scrollRoot = document.getElementById("wiki-content-area");
     if (!target || !scrollRoot) return;
@@ -47,6 +51,7 @@ export default function TableOfContents({ content, slugByName }: TableOfContents
       behavior: "auto",
     });
     setActiveId(id);
+    onSelectHeading?.(id);
   }
 
   if (headings.length < 2) return null;
@@ -65,7 +70,7 @@ export default function TableOfContents({ content, slugByName }: TableOfContents
             return (
               <a
                 key={heading.id}
-                href={`#${heading.id}`}
+                href={slug ? formatRouteHash(slug, heading.id) : "#" + heading.id}
                 onClick={(event) => handleHeadingClick(event, heading.id)}
                 style={{ paddingLeft: `${indent + 8}px` }}
                 className={`block py-1 text-xs leading-relaxed border-l-2 transition-colors ${

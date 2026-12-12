@@ -300,7 +300,7 @@ test("chapter links to another Wiki article stay inside the reader", () => {
     slugByName: new Map([["kgpr/views.md", "kgpr__views"]]),
   }));
   assert.ok(!html.includes('target="_blank"'));
-  assert.ok(html.includes("<button"));
+  assert.ok(html.includes('href="#kgpr__views::visibility"'));
   assert.ok(html.includes("可见性章节"));
 });
 

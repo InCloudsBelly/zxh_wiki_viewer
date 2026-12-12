@@ -74,6 +74,90 @@ function rehypeArticleMarkup() {
   };
 }
 
+function extractSingleAnchorId(node) {
+  if (!node || node.type !== "element") return null;
+  if ((node.tagName === "a" || node.tagName === "span") && !node.properties?.href) {
+    if (node.children?.some((child) => child.type !== "text" || child.value.trim())) return null;
+    const id = node.properties?.id || (node.tagName === "a" && node.properties?.name);
+    if (typeof id === "string" && id.trim()) return id.trim();
+  }
+  if (node.tagName === "p" && Array.isArray(node.children)) {
+    const significant = node.children.filter(
+      (c) => !(c.type === "text" && !c.value.trim())
+    );
+    if (significant.length === 1) {
+      return extractSingleAnchorId(significant[0]);
+    }
+  }
+  return null;
+}
+
+function stripAnchorId(node) {
+  if (!node || node.type !== "element") return;
+  if ((node.tagName === "a" || node.tagName === "span") && !node.properties?.href) {
+    if (node.properties) {
+      delete node.properties.id;
+      delete node.properties.name;
+    }
+    return;
+  }
+  if (node.tagName === "p" && Array.isArray(node.children)) {
+    for (const c of node.children) stripAnchorId(c);
+  }
+}
+
+/**
+ * Unify explicit anchor IDs (<a id="foo"></a> right before a heading) with heading IDs
+ * so TOC, dual-track switching, and deep links share one stable ID while preserving
+ * the previous heading-derived ID as a compatibility alias.
+ */
+function rehypeStableHeadingAnchors() {
+  return (tree) => {
+    const walk = (node) => {
+      if (!Array.isArray(node.children)) return;
+      const children = node.children;
+      for (let i = 0; i < children.length; i++) {
+        const current = children[i];
+        if (current.type === "element" && /^h[1-4]$/.test(current.tagName)) {
+          // Look back past whitespace text nodes for an explicit anchor node.
+          let prevIdx = i - 1;
+          while (
+            prevIdx >= 0 &&
+            children[prevIdx].type === "text" &&
+            !children[prevIdx].value.trim()
+          ) {
+            prevIdx--;
+          }
+          if (prevIdx >= 0) {
+            const explicitId = extractSingleAnchorId(children[prevIdx]);
+            if (explicitId) {
+              const derivedId =
+                typeof current.properties?.id === "string"
+                  ? current.properties.id
+                  : null;
+              current.properties = { ...(current.properties || {}), id: explicitId };
+              stripAnchorId(children[prevIdx]);
+              if (derivedId && derivedId !== explicitId) {
+                current.children = [
+                  {
+                    type: "element",
+                    tagName: "span",
+                    properties: { id: derivedId, "aria-hidden": "true" },
+                    children: [],
+                  },
+                  ...(current.children || []),
+                ];
+              }
+            }
+          }
+        }
+        walk(current);
+      }
+    };
+    walk(tree);
+  };
+}
+
 /**
  * Shared parsing and heading identity; display-only plugins run after this prefix.
  * @param {Map<string, string>} [slugByName]
@@ -82,7 +166,7 @@ function rehypeArticleMarkup() {
 export function markdownOptions(slugByName = new Map()) {
   return {
     remarkPlugins: [remarkGfm, remarkMath, [remarkWikiLinks, { slugByName }]],
-    rehypePlugins: [rehypeRaw, rehypeArticleMarkup, rehypeSlug],
+    rehypePlugins: [rehypeRaw, rehypeArticleMarkup, rehypeSlug, rehypeStableHeadingAnchors],
   };
 }
 
@@ -90,9 +174,8 @@ export function markdownOptions(slugByName = new Map()) {
  * Read the same IDs as the article, without expanding formulas or highlighting code.
  * @param {string} content
  * @param {Map<string, string>} [slugByName]
- * @returns {Array<{id: string, text: string, level: number}>}
  */
-export function extractHeadings(content, slugByName) {
+export function analyzeMarkdown(content, slugByName) {
   const options = markdownOptions(slugByName);
   const processor = unified()
     .use(remarkParse)
@@ -102,14 +185,36 @@ export function extractHeadings(content, slugByName) {
   const tree = processor.runSync(processor.parse(content), content);
   const headings = [];
   const text = (node) => node.type === "text" ? node.value : (node.children || []).map(text).join("");
-  const walk = (node) => {
-    // Assign IDs on the complete tree first: hidden and h5/h6 headings occupy suffixes.
-    if (node.type === "element" && node.tagName === "details") return;
-    if (node.type === "element" && /^h[1-4]$/.test(node.tagName) && typeof node.properties?.id === "string") {
-      headings.push({ id: node.properties.id, text: text(node), level: Number(node.tagName[1]) });
+  const anchors = new Set();
+  const duplicates = new Set();
+  const links = [];
+  const walk = (node, inDetails = false, hidden = false) => {
+    if (node.type === "element") {
+      const { tagName, properties: props = {} } = node;
+      const id = props.id || (tagName === "a" && !props.href && props.name);
+      inDetails ||= tagName === "details";
+      hidden ||= !!props.hidden || ["script", "style", "template", "textarea"].includes(tagName);
+      if (typeof id === "string" && id) {
+        if (anchors.has(id)) duplicates.add(id);
+        anchors.add(id);
+        // Slug allocation includes h5/h6 and collapsed sections, the TOC does not.
+        if (!inDetails && !hidden && /^h[1-4]$/.test(tagName)) {
+          headings.push({ id, text: text(node), level: Number(tagName[1]) });
+        }
+      }
+      // Only rendered Markdown links count. Ignore raw HTML, empty labels and wiki syntax.
+      if (!hidden && tagName === "a" && typeof props.href === "string" &&
+          content[node.position?.start.offset] === "[" && text(node).trim()) {
+        links.push(props.href);
+      }
     }
-    for (const child of node.children || []) walk(child);
+    for (const child of node.children || []) walk(child, inDetails, hidden);
   };
   walk(tree);
-  return headings;
+  return { headings, anchors, duplicates: [...duplicates], links,
+    usableAnchors: new Set(headings.map(({ id }) => id)) };
+}
+
+export function extractHeadings(content, slugByName) {
+  return analyzeMarkdown(content, slugByName).headings;
 }

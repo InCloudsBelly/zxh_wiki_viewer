@@ -485,3 +485,111 @@ body {
   z-index: 100;
   transition: width 0.1s linear;
 }
+
+/* ─── Interactive <details> cards ─── */
+.wiki-content details,
+.wiki-content details.wiki-details-card {
+  margin: 1.25rem 0;
+  border: 1px solid var(--border-secondary);
+  border-left: 3px solid var(--accent-vivid);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+  overflow: hidden;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.wiki-content details[open] {
+  border-color: var(--border-secondary);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+
+.wiki-content details > summary {
+  padding: 0.75rem 1rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.wiki-content details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.wiki-content details > summary::before {
+  content: "▸";
+  display: inline-block;
+  color: var(--accent-vivid);
+  font-size: 0.9em;
+  transition: transform 0.2s ease;
+  flex-shrink: 0;
+}
+
+.wiki-content details[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.wiki-content details > summary:hover {
+  background: var(--bg-hover);
+  color: var(--accent-vivid);
+}
+
+.wiki-content details[open] > summary {
+  border-bottom: 1px solid var(--border-primary);
+}
+
+.wiki-content details > :not(summary) {
+  margin-left: 1rem;
+  margin-right: 1rem;
+}
+
+.wiki-content details > :nth-child(2) {
+  margin-top: 0.9rem;
+}
+
+.wiki-content details > :last-child {
+  margin-bottom: 0.9rem;
+}
+
+.wiki-content details .wiki-details-companion:empty {
+  display: none;
+  margin: 0;
+}
+
+/* ─── Compact collapsed pill for trailing Engine/...#Lxxx source links on legacy pages ─── */
+.wiki-content details.wiki-source-pill {
+  margin: 0.25rem 0 0.75rem 0;
+  border: 1px solid var(--border-primary);
+  border-left: 2px solid var(--accent-blue);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.wiki-content details.wiki-source-pill > summary {
+  padding: 0.25rem 0.65rem;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  background: transparent;
+}
+
+.wiki-content details.wiki-source-pill > summary:hover {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+}
+
+.wiki-content details.wiki-source-pill .wiki-source-pill-list {
+  padding: 0.45rem 0.75rem;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-family: var(--font-mono), monospace;
+  font-size: 0.75rem;
+}

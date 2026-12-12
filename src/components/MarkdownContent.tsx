@@ -5,11 +5,26 @@ import { Check, Copy } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
+import { decodeFragment, formatRouteHash, plainClick } from "../lib/wiki-route.mjs";
 import { markdownOptions } from "../lib/markdown.mjs";
 import type { WikiPage } from "@/lib/github";
 import type { Components } from "react-markdown";
 import MermaidBlock from "./MermaidBlock";
 import ImagePreview from "./ImagePreview";
+import {
+  PageInteractiveHero,
+  DetailsInteractiveCompanion,
+} from "./InteractiveWidgets";
+
+function extractText(node: React.ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractText).join("");
+  if (node && typeof node === "object" && "props" in node) {
+    const props = (node as { props?: { children?: React.ReactNode } }).props;
+    return extractText(props?.children);
+  }
+  return "";
+}
 
 function copyToClipboard(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
@@ -75,7 +90,11 @@ interface MarkdownContentProps {
   page: WikiPage;
   owner: string;
   repo: string;
-  onNavigate: (slug: string) => void;
+  onNavigate: (slug: string, anchor?: string) => void;
+  onAnchorChange?: (anchor: string) => void;
+  activeAnchor?: string;
+  scrollToTopOnMissingAnchor?: boolean;
+  companionPage?: WikiPage | null;
   slugByName: Map<string, string>;
   backlinks?: { slug: string; title: string }[];
 }
@@ -128,7 +147,7 @@ function normalizeRelativePath(path: string): string {
 }
 
 function resolveMarkdownPath(href: string, pagePath: string): string {
-  const cleanHref = href.split("#")[0];
+  const cleanHref = decodeFragment(href.split(/[?#]/)[0]);
   if (cleanHref.startsWith("/")) return normalizeRelativePath(cleanHref.slice(1));
 
   const pageDir = pagePath.includes("/")
@@ -151,99 +170,207 @@ function isAsciiDiagram(code: string): boolean {
   return diagramLines.length / lines.length >= 0.2;
 }
 
+function isSourceRefLinkNode(node: React.ReactNode): boolean {
+  if (!node || typeof node !== "object" || !("props" in node)) return false;
+  const props = (node as { props?: { href?: unknown; children?: React.ReactNode } }).props;
+  if (typeof props?.href !== "string" || !/^https?:\/\//i.test(props.href)) return false;
+  const label = extractText(props.children).trim();
+  return /^Engine\/[^\s]+#L\d+/i.test(label);
+}
+
+function isWhitespaceOrBreak(node: React.ReactNode): boolean {
+  if (typeof node === "string") return node.trim() === "";
+  if (node && typeof node === "object" && "type" in node && (node as React.ReactElement).type === "br") {
+    return true;
+  }
+  return false;
+}
+
+function splitTrailingSourceRefs(children: React.ReactNode): {
+  body: React.ReactNode[];
+  refs: React.ReactNode[];
+} | null {
+  const arr = Array.isArray(children) ? children : [children];
+  const refs: React.ReactNode[] = [];
+  let cutIdx = arr.length;
+
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const item = arr[i];
+    if (isWhitespaceOrBreak(item)) {
+      cutIdx = i;
+      continue;
+    }
+    if (isSourceRefLinkNode(item)) {
+      refs.unshift(item);
+      cutIdx = i;
+      continue;
+    }
+    break;
+  }
+
+  if (refs.length < 2) return null;
+  const body = arr.slice(0, cutIdx);
+  return { body, refs };
+}
+
 function MarkdownContent({
   page,
   owner,
   repo,
   onNavigate,
+  onAnchorChange,
+  activeAnchor = "",
+  scrollToTopOnMissingAnchor = false,
+  companionPage = null,
   slugByName,
   backlinks = [],
 }: MarkdownContentProps) {
   const options = markdownOptions(slugByName);
-  const pendingAnchor = useRef<{ slug: string; fragment: string } | null>(null);
   const scrollToAnchor = useCallback((fragment: string) => {
-    let id = fragment;
-    try { id = decodeURIComponent(fragment); } catch { /* Keep literal IDs. */ }
-    const target = document.getElementById(id);
-    if (!target) return;
+    const content = document.getElementById("wiki-content-area");
+    const target = document.getElementById(fragment);
+    if (!content || !target || target === content || !content.contains(target)) return false;
     for (let parent = target.parentElement; parent; parent = parent.parentElement) {
       if (parent.tagName === "DETAILS") parent.setAttribute("open", "");
     }
-    target.scrollIntoView({ block: "start", behavior: "auto" });
+    // Keep the heading visible after the article entrance animation settles.
+    content.scrollTo({
+      top: content.scrollTop + target.getBoundingClientRect().top - content.getBoundingClientRect().top - 24,
+      behavior: "auto",
+    });
+    return true;
   }, []);
 
   useEffect(() => {
-    const pending = pendingAnchor.current;
-    pendingAnchor.current = null;
-    if (pending?.slug === page.slug) scrollToAnchor(pending.fragment);
-  }, [page.slug, scrollToAnchor]);
+    if (activeAnchor) {
+      const timer = setTimeout(() => {
+        if (!scrollToAnchor(activeAnchor) && scrollToTopOnMissingAnchor) {
+          document.getElementById("wiki-content-area")?.scrollTo({ top: 0, behavior: "auto" });
+        }
+      }, 50);
+      return () => clearTimeout(timer);
+    }
+    if (scrollToTopOnMissingAnchor) {
+      document.getElementById("wiki-content-area")?.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }, [page.slug, activeAnchor, scrollToAnchor, scrollToTopOnMissingAnchor]);
 
   const backlinksClassName =
     page.links.length > 0
       ? "mt-4"
       : "mt-10 pt-6 border-t border-border-primary";
 
+  const isAgentPage = page.path.toLowerCase().startsWith("agent/");
+
+  const shared = companionPage?.frontmatter?.companion_anchors;
+  const returnAnchor = Array.isArray(shared) && shared.includes(activeAnchor) ? activeAnchor : "";
   const components: Components = {
     script: () => null,
-    a: ({ href, children }) => {
-      if (href?.startsWith("#wiki:")) {
-        const targetSlug = href.replace("#wiki:", "");
+    p: ({ children, ...props }) => {
+      if (!isAgentPage) {
+        const split = splitTrailingSourceRefs(children);
+        if (split) {
+          return (
+            <div className="mb-4">
+              {split.body.length > 0 && <p {...props} className="mb-1.5">{split.body}</p>}
+              <details className="wiki-source-pill">
+                <summary>源码行号引用（{split.refs.length} 处）</summary>
+                <div className="wiki-source-pill-list">
+                  {split.refs.map((refNode, idx) => (
+                    <div key={idx} className="truncate">
+                      {refNode}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            </div>
+          );
+        }
+      }
+      return <p {...props}>{children}</p>;
+    },
+    details: ({ children, ...props }) => {
+      const childArray = Array.isArray(children) ? children : [children];
+      let summaryText = "";
+      for (const child of childArray) {
+        if (
+          child &&
+          typeof child === "object" &&
+          "type" in child &&
+          (child as React.ReactElement).type === "summary"
+        ) {
+          summaryText = extractText(child);
+          break;
+        }
+      }
+      return (
+        <details className="wiki-details-card" {...props}>
+          {children}
+          {owner === "local" && summaryText && (
+            <div className="wiki-details-companion">
+              <DetailsInteractiveCompanion
+                summaryText={summaryText}
+                pagePath={page.path}
+              />
+            </div>
+          )}
+        </details>
+      );
+    },
+    a: ({ href, id, children, ...rest }) => {
+      const legacyName =
+        typeof (rest as Record<string, unknown>).name === "string"
+          ? ((rest as Record<string, unknown>).name as string)
+          : undefined;
+      const anchorId = id || legacyName;
+      // Preserve explicit anchor targets (<a id="foo"></a> / <a name="foo"></a>) without href
+      if (!href) {
+        return <a id={anchorId}>{children}</a>;
+      }
+      const fragment = href.includes("#") ? decodeFragment(href.slice(href.indexOf("#") + 1)) : "";
+      const routeLink = (slug: string, anchor: string) => (
+        <a id={anchorId} href={formatRouteHash(slug, anchor)}
+          onClick={(event) => {
+            if (!plainClick(event)) return;
+            event.preventDefault();
+            if (anchor && slug === page.slug) {
+              scrollToAnchor(anchor);
+              onAnchorChange?.(anchor);
+            } else {
+              onNavigate(slug, anchor);
+            }
+          }}>
+          {children}
+        </a>
+      );
+      if (href.startsWith("#wiki:")) {
         return (
-          <button
-            type="button"
-            onClick={() => onNavigate(targetSlug)}
-            className="text-text-link hover:brightness-125 transition-colors cursor-pointer bg-transparent p-0 inline"
-          >
+          <button type="button" id={anchorId} className="text-text-link hover:brightness-125 cursor-pointer"
+            onClick={() => onNavigate(href.slice(6))}>
             {children}
           </button>
         );
       }
-      // Internal .md link inside the wiki.
-      if (href && !/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(href) && /\.md(?:#.*)?$/i.test(href)) {
+      if (href.startsWith("#")) return routeLink(page.slug, fragment);
+      if (!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href) &&
+          /\.md$/i.test(decodeFragment(href.split(/[?#]/)[0]))) {
         const resolvedPath = resolveMarkdownPath(href, page.path);
-        const resolvedKey = resolvedPath.replace(/\.md$/i, "").toLowerCase();
-        const basenameKey = resolvedKey.split("/").pop() ?? resolvedKey;
-        const targetSlug =
-          slugByName.get(resolvedPath.toLowerCase()) ??
-          slugByName.get(resolvedKey) ??
-          slugByName.get(basenameKey);
-
-        if (targetSlug) {
-          return (
-            <button
-              type="button"
-              onClick={() => {
-                const fragment = href.includes("#") ? href.slice(href.indexOf("#") + 1) : "";
-                if (fragment && targetSlug === page.slug) {
-                  scrollToAnchor(fragment);
-                  return;
-                }
-                pendingAnchor.current = fragment ? { slug: targetSlug, fragment } : null;
-                onNavigate(targetSlug);
-              }}
-              className="text-text-link hover:brightness-125 transition-colors cursor-pointer bg-transparent p-0 inline"
-            >
-              {children}
-            </button>
-          );
-        }
+        const key = resolvedPath.toLowerCase();
+        // A missing contract must follow the same full-path fallback as a direct URL.
+        const targetSlug = slugByName.get(key) ?? (key.startsWith("agent/")
+          ? resolvedPath.slice(0, -3).replaceAll("/", "__")
+          : slugByName.get(key.split("/").pop()!.slice(0, -3)));
+        if (targetSlug) return routeLink(targetSlug, fragment);
 
         const resolvedUrl = resolveRelativeUrl(href, page.path, owner, repo);
         return (
-          <a href={resolvedUrl} target="_blank" rel="noopener noreferrer">
+          <a id={anchorId} href={resolvedUrl} target="_blank" rel="noopener noreferrer">
             {children}
           </a>
         );
       }
-      // Anchor link
-      if (href?.startsWith("#")) {
-        return <a href={href} onClick={(event) => {
-          event.preventDefault();
-          scrollToAnchor(href.slice(1));
-        }}>{children}</a>;
-      }
       return (
-        <a href={href ?? undefined} target="_blank" rel="noopener noreferrer">
+        <a id={anchorId} href={href} target="_blank" rel="noopener noreferrer">
           {children}
         </a>
       );
@@ -308,7 +435,7 @@ function MarkdownContent({
   };
 
   return (
-    <div className="animate-fade-in">
+    <div className={activeAnchor ? undefined : "animate-fade-in"}>
       {/* Frontmatter badges */}
       {page.frontmatter && Object.keys(page.frontmatter).length > 0 && (
         <div className="flex flex-wrap gap-2 mb-6">
@@ -338,6 +465,21 @@ function MarkdownContent({
             ))}
         </div>
       )}
+
+      {companionPage && (
+        <a className="inline-block mb-4 text-text-link"
+          href={formatRouteHash(companionPage.slug, returnAnchor)}
+          onClick={(event) => {
+            if (!plainClick(event)) return;
+            event.preventDefault();
+            onNavigate(companionPage.slug, returnAnchor);
+          }}>
+          返回正文
+        </a>
+      )}
+
+      {/* Interactive visualization hero for key technical pages */}
+      {owner === "local" && <PageInteractiveHero pagePath={page.path} />}
 
       {/* Markdown content */}
       <ImagePreview key={page.slug}>

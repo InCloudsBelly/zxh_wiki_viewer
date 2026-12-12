@@ -1,5 +1,7 @@
 "use client";
 
+import { formatRouteHash } from "../lib/wiki-route.mjs";
+
 import { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import {
   BookOpen,
@@ -75,29 +77,46 @@ interface WikiViewerProps {
   repo: string;
 }
 
-function readSlugFromHash(): string {
-  if (typeof window === "undefined") return "";
+interface ParsedRoute {
+  slug: string;
+  anchor: string;
+}
+
+function readRouteFromHash(): ParsedRoute {
+  if (typeof window === "undefined") return { slug: "", anchor: "" };
   const rawHash = window.location.hash.replace(/^#/, "");
+  if (!rawHash) return { slug: "", anchor: "" };
+  const sepIdx = rawHash.indexOf("::");
+  if (sepIdx >= 0) {
+    const rawSlug = rawHash.slice(0, sepIdx);
+    const rawAnchor = rawHash.slice(sepIdx + 2);
+    let slug = rawSlug;
+    let anchor = rawAnchor;
+    try { slug = decodeURIComponent(rawSlug); } catch { /* keep raw */ }
+    try { anchor = decodeURIComponent(rawAnchor); } catch { /* keep raw */ }
+    return { slug, anchor };
+  }
   try {
-    return decodeURIComponent(rawHash);
+    return { slug: decodeURIComponent(rawHash), anchor: "" };
   } catch {
-    return rawHash;
+    return { slug: rawHash, anchor: "" };
   }
 }
 
-function pushSlugToHistory(slug: string) {
-  if (readSlugFromHash() === slug) return;
-  history.pushState(null, "", `#${encodeURIComponent(slug)}`);
+function pushRouteToHistory(slug: string, anchor = "") {
+  const current = readRouteFromHash();
+  if (current.slug === slug && current.anchor === anchor) return;
+  history.pushState(null, "", formatRouteHash(slug, anchor));
 }
 
-function replaceSlugInHistory(slug: string) {
-  if (readSlugFromHash() === slug) return;
-  history.replaceState(null, "", `#${encodeURIComponent(slug)}`);
+function replaceRouteInHistory(slug: string, anchor = "") {
+  const current = readRouteFromHash();
+  if (current.slug === slug && current.anchor === anchor) return;
+  history.replaceState(null, "", formatRouteHash(slug, anchor));
 }
 
 export default function WikiViewer({ data, loading, error, label, owner, repo }: WikiViewerProps) {
-  const [initialHash] = useState(readSlugFromHash);
-  const [activeSlug, setActiveSlug] = useState<string | null>(null);
+  const [route, setRoute] = useState(readRouteFromHash);
   const [viewMode, setViewMode] = useState<ViewMode>("read");
   const [searchOpen, setSearchOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -108,42 +127,43 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
   >({});
   const viewportSnapshotsRef = useRef<Partial<Record<SourceViewMode, ViewportSnapshot>>>({});
 
-  const initialSlug = useMemo(() => {
-    if (!data) return null;
-    if (initialHash && data.pages.some((p) => p.slug === initialHash)) {
-      return initialHash;
-    }
-    const readmePage = data.pages.find(
+  const visiblePages = useMemo(
+    () => (data ? data.pages.filter((p) => !p.path.toLowerCase().startsWith("agent/")) : []),
+    [data]
+  );
+
+  const homePage = useMemo(() => {
+    const readmePage = visiblePages.find(
       (p) =>
         p.path.toLowerCase() === "readme.md" ||
         p.path.toLowerCase() === "index.md"
     );
-    return readmePage?.slug ?? data.pages[0]?.slug ?? null;
-  }, [data, initialHash]);
+    return readmePage ?? visiblePages[0] ?? null;
+  }, [visiblePages]);
 
-  const resolvedActiveSlug = useMemo(() => {
-    if (!data || !activeSlug) return initialSlug;
-    return data.pages.some((p) => p.slug === activeSlug)
-      ? activeSlug
-      : initialSlug;
-  }, [activeSlug, data, initialSlug]);
+  const requestedPage = data?.pages.find((page) => page.slug === route.slug);
+  const missingCompanion = !requestedPage && route.slug.startsWith("agent__");
+  const humanSlug = missingCompanion ? route.slug.slice("agent__".length) : "";
+  const fallbackPage = humanSlug ? visiblePages.find((page) => page.slug === humanSlug) : undefined;
+  const activePage = requestedPage ?? fallbackPage ?? homePage;
+  const resolvedActiveSlug = activePage?.slug ?? null;
+  const activeAnchor = missingCompanion && !fallbackPage ? "" : route.anchor;
 
   useEffect(() => {
     if (!data) return;
 
     function syncSlugFromHistory() {
-      const nextSlug = readSlugFromHash();
-      setActiveSlug(
-        nextSlug && data?.pages.some((p) => p.slug === nextSlug)
-          ? nextSlug
-          : null
-      );
+      const next = readRouteFromHash();
+      setRoute(next);
+      setViewMode("read");
       setSearchOpen(false);
       setSidebarOpen(false);
       setReadingProgress(0);
-      document
-        .getElementById("wiki-content-area")
-        ?.scrollTo({ top: 0, behavior: "auto" });
+      if (!next.anchor) {
+        document
+          .getElementById("wiki-content-area")
+          ?.scrollTo({ top: 0, behavior: "auto" });
+      }
     }
 
     window.addEventListener("popstate", syncSlugFromHistory);
@@ -184,25 +204,30 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  const activePage = useMemo(
-    () => data?.pages.find((p) => p.slug === resolvedActiveSlug) ?? null,
-    [data, resolvedActiveSlug]
-  );
-
   const slugByName = useMemo(() => {
     const map = new Map<string, string>();
     if (data) {
       for (const p of data.pages) {
+        const isAgent = p.path.toLowerCase().startsWith("agent/");
         const name = p.path.split("/").pop()!.replace(/\.md$/, "").toLowerCase();
         const path = p.path.toLowerCase();
         const pathWithoutExtension = path.replace(/\.md$/, "");
-        map.set(name, p.slug);
+        // Agent companion pages are addressed by full path only and never pollute short-name index;
+        // preserve original last-wins precedence among non-agent pages.
+        if (!isAgent) {
+          map.set(name, p.slug);
+        }
         map.set(path, p.slug);
         map.set(pathWithoutExtension, p.slug);
       }
     }
     return map;
   }, [data]);
+
+  const companionPage = activePage?.path.toLowerCase().startsWith("agent/")
+    ? visiblePages.find((p) => p.path === activePage.path.slice("agent/".length))
+    : null;
+  const publicData = useMemo(() => data && { ...data, pages: visiblePages }, [data, visiblePages]);
 
   // Backlinks: pages that link TO the active page
   const backlinks = useMemo(() => {
@@ -223,16 +248,27 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
     });
   }, [data, resolvedActiveSlug]);
 
-  const handleNavigate = useCallback((slug: string) => {
-    setActiveSlug(slug);
+  const handleNavigate = useCallback((slug: string, anchor = "") => {
+    setRoute({ slug, anchor });
     setViewMode("read");
     setSidebarOpen(false);
     setReadingProgress(0);
-    document
-      .getElementById("wiki-content-area")
-      ?.scrollTo({ top: 0, behavior: "auto" });
-    pushSlugToHistory(slug);
+    if (!anchor) {
+      document
+        .getElementById("wiki-content-area")
+        ?.scrollTo({ top: 0, behavior: "auto" });
+    }
+    pushRouteToHistory(slug, anchor);
   }, []);
+
+  const handleAnchorChange = useCallback(
+    (anchor: string) => {
+      if (!resolvedActiveSlug) return;
+      setRoute({ slug: resolvedActiveSlug, anchor });
+      pushRouteToHistory(resolvedActiveSlug, anchor);
+    },
+    [resolvedActiveSlug]
+  );
 
   const updateViewportSnapshot = useCallback(
     (viewMode: SourceViewMode, snapshot: ViewportSnapshot) => {
@@ -252,14 +288,14 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
           viewport: viewportSnapshotsRef.current[viewMode],
         },
       ]);
-      setActiveSlug(slug);
+      setRoute({ slug, anchor: "" });
       setViewMode("read");
       setSidebarOpen(false);
       setReadingProgress(0);
       document
         .getElementById("wiki-content-area")
         ?.scrollTo({ top: 0, behavior: "auto" });
-      pushSlugToHistory(slug);
+      pushRouteToHistory(slug);
     },
     []
   );
@@ -275,16 +311,16 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
         [frame.viewMode]: frame.viewport,
       }));
     }
-    setActiveSlug(frame.restoreSlug);
+    setRoute({ slug: frame.restoreSlug, anchor: "" });
     setViewMode(frame.viewMode);
     setSidebarOpen(false);
     setReadingProgress(0);
-    replaceSlugInHistory(frame.restoreSlug);
+    replaceRouteInHistory(frame.restoreSlug);
   }, [navigationStack]);
 
   const handleGraphSelect = useCallback((slug: string) => {
-    setActiveSlug(slug);
-    pushSlugToHistory(slug);
+    setRoute({ slug, anchor: "" });
+    pushRouteToHistory(slug);
   }, []);
 
   const handleCosmosNavigate = useCallback(
@@ -365,7 +401,7 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
     );
   }
 
-  if (!data) return null;
+  if (!data || !publicData) return null;
 
   const returnFrame =
     viewMode === "read" ? navigationStack[navigationStack.length - 1] : undefined;
@@ -415,7 +451,7 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
             {label}
           </span>
           <span className="text-xs text-text-tertiary hidden sm:inline">
-            {"· " + data.pages.length + " 页"}
+            {"· " + visiblePages.length + " 页"}
           </span>
         </div>
 
@@ -499,6 +535,25 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
               id="wiki-content-area"
               className="flex-1 overflow-y-auto px-6 sm:px-10 py-8"
             >
+              {missingCompanion && (
+                <div
+                  role="status"
+                  className="max-w-3xl mx-auto mb-5 rounded-lg border border-border-primary bg-bg-secondary px-4 py-3 text-sm text-text-secondary"
+                >
+                  {fallbackPage
+                    ? "该 Agent 伴生页不存在，已打开对应的人类版。"
+                    : "该 Agent 伴生页和对应的人类版均不存在。"}
+                  {!fallbackPage && homePage && (
+                    <button
+                      type="button"
+                      className="ml-2 text-text-link underline"
+                      onClick={() => handleNavigate(homePage.slug)}
+                    >
+                      返回阅读入口
+                    </button>
+                  )}
+                </div>
+              )}
               {activePage ? (
                 <div className="max-w-3xl mx-auto">
                   <MarkdownContent
@@ -506,6 +561,10 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
                     owner={owner}
                     repo={repo}
                     onNavigate={handleNavigate}
+                    onAnchorChange={handleAnchorChange}
+                    activeAnchor={activeAnchor}
+                    scrollToTopOnMissingAnchor={missingCompanion}
+                    companionPage={companionPage}
                     slugByName={slugByName}
                     backlinks={backlinks}
                   />
@@ -519,7 +578,12 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
             </div>
             {activePage && (
               <div className="pr-6 pt-8 hidden xl:block">
-                <TableOfContents content={activePage.content} slugByName={slugByName} />
+                <TableOfContents
+                  slug={activePage.slug}
+                  content={activePage.content}
+                  slugByName={slugByName}
+                  onSelectHeading={handleAnchorChange}
+                />
               </div>
             )}
           </div>
@@ -555,7 +619,7 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
             <MindMap
               nodes={data.graph.nodes}
               links={data.graph.links}
-              pages={data.pages}
+              pages={visiblePages}
               activeSlug={resolvedActiveSlug}
               onSelect={handleGraphSelect}
               onNavigate={handleMindMapNavigate}
@@ -568,7 +632,7 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
         {viewMode === "gallery" && (
           <div className="flex-1 overflow-hidden">
             <GalleryView
-              data={data}
+              data={publicData}
               onSelect={handleGalleryNavigate}
             />
           </div>
@@ -577,7 +641,7 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
         {viewMode === "glossary" && (
           <div className="flex-1 overflow-hidden">
             <GlossaryView
-              data={data}
+              data={publicData}
               onSelect={handleGlossaryNavigate}
             />
           </div>
@@ -586,7 +650,7 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
         {viewMode === "stats" && (
           <div className="flex-1 overflow-hidden">
             <StatsView
-              data={data}
+              data={publicData}
               onSelect={handleStatsNavigate}
             />
           </div>
@@ -595,7 +659,7 @@ export default function WikiViewer({ data, loading, error, label, owner, repo }:
 
       {searchOpen && (
         <SearchDialog
-          pages={data.pages}
+          pages={visiblePages}
           onClose={() => setSearchOpen(false)}
           onSelect={handleNavigate}
         />

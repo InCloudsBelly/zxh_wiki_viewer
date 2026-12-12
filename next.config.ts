@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   devIndicators: false,
-  allowedDevOrigins: ["relay.1314520ai.com"],
+  allowedDevOrigins: ["relay.1314520ai.com", "127.0.0.1"],
   turbopack: {
     ignoreIssue: [
       {
